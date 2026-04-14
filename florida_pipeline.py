@@ -25,6 +25,13 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import unquote, urlparse
 
+# Force UTF-8 stdout/stderr so Unicode business names don't crash print() on Windows
+try:
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
 import requests
 import urllib3
 urllib3.disable_warnings()
@@ -537,6 +544,25 @@ def main():
 
     if args.limit:
         all_businesses = all_businesses[:args.limit]
+
+    # Resume capability: skip businesses already processed in a previous run.
+    # We track by corp_number (unique 12-char ID from Florida SOS).
+    processed_path = os.path.join(BASE_DIR, "processed_corp_numbers.txt")
+    processed_set = set()
+    if os.path.exists(processed_path):
+        with open(processed_path, "r", encoding="utf-8") as pf:
+            for line in pf:
+                cn = line.strip()
+                if cn:
+                    processed_set.add(cn)
+        print(f"  Resume: found {len(processed_set)} previously-processed businesses, will skip them")
+
+    if processed_set:
+        before = len(all_businesses)
+        all_businesses = [b for b in all_businesses if b.get("corp_number") not in processed_set]
+        skipped = before - len(all_businesses)
+        print(f"  Resume: skipped {skipped}, {len(all_businesses)} remaining to process")
+
     print(f"  Processing: {len(all_businesses)}")
 
     # Step 3-4: Find domains + check Shopify + qualify
@@ -548,6 +574,26 @@ def main():
     shopify_found = 0
     total = len(all_businesses)
 
+    # Open CSV for incremental writes so progress survives crashes/restarts.
+    # Append mode if file already exists (preserves prior runs' qualified leads).
+    output_path = args.output or os.path.join(BASE_DIR, "florida_shopify_stores.csv")
+    fieldnames = [
+        "Corp Number", "Business Name", "City", "State", "Zip", "Domain",
+        "Domain Method", "Score", "Tier", "Products", "Avg Price",
+        "Ad Pixels", "Apps", "Reviews",
+    ]
+    csv_exists = os.path.exists(output_path) and os.path.getsize(output_path) > 0
+    csv_file = open(output_path, "a" if csv_exists else "w", newline="", encoding="utf-8")
+    csv_writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+    if not csv_exists:
+        csv_writer.writeheader()
+        csv_file.flush()
+
+    # Open processed-corp-numbers log in append mode for incremental tracking
+    processed_log = open(processed_path, "a", encoding="utf-8")
+
+    all_shopify = []
+
     # Process sequentially to respect DDG rate limits
     # But domain guessing can be parallel
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
@@ -555,7 +601,11 @@ def main():
 
         for future in as_completed(futures):
             completed += 1
-            result = future.result()
+            try:
+                result = future.result()
+            except Exception as e:
+                print(f"     [{completed}/{total}] worker error: {e}")
+                continue
             results.append(result)
 
             biz = result["business"]
@@ -566,57 +616,76 @@ def main():
             if domain:
                 domains_found += 1
 
+            # Incrementally write qualified Shopify stores to CSV
+            if shopify and shopify["is_shopify"]:
+                all_shopify.append(result)
+                if shopify["tier"] != "SKIP":
+                    try:
+                        sigs = shopify["signals"]
+                        csv_writer.writerow({
+                            "Corp Number": biz.get("corp_number", ""),
+                            "Business Name": biz["name"],
+                            "City": biz["city"],
+                            "State": biz["state"],
+                            "Zip": biz["zip"],
+                            "Domain": domain,
+                            "Domain Method": method,
+                            "Score": shopify["score"],
+                            "Tier": shopify["tier"],
+                            "Products": sigs.get("products", ""),
+                            "Avg Price": sigs.get("avg_price", ""),
+                            "Ad Pixels": ", ".join(sigs.get("pixels", [])),
+                            "Apps": ", ".join(sigs.get("apps", [])),
+                            "Reviews": sigs.get("reviews", ""),
+                        })
+                        csv_file.flush()
+                    except Exception as e:
+                        print(f"     csv write error: {e}")
+
+            # Record this corp_number as processed (for resume on next run)
+            try:
+                cn = biz.get("corp_number", "")
+                if cn:
+                    processed_log.write(cn + "\n")
+                    processed_log.flush()
+            except Exception:
+                pass
+
+            # Defensive print wrapper — never let a console encoding bug kill the run
+            def safe_print(msg):
+                try:
+                    print(msg)
+                except Exception:
+                    try:
+                        print(msg.encode("ascii", "replace").decode("ascii"))
+                    except Exception:
+                        pass
+
             if shopify and shopify["is_shopify"]:
                 shopify_found += 1
                 tier = shopify["tier"]
                 score = shopify["score"]
                 icon = {"HOT": ">>", "WARM": "> ", "COOL": "  ", "COLD": "  "}.get(tier, "  ")
-                print(f"  {icon} [{completed}/{total}] SHOPIFY {tier:<5} {score:>3}pts  {biz['name'][:35]:<35}  {domain}")
+                safe_print(f"  {icon} [{completed}/{total}] SHOPIFY {tier:<5} {score:>3}pts  {biz['name'][:35]:<35}  {domain}")
                 if tier in ("HOT", "WARM"):
                     apps = shopify["signals"].get("apps", [])
                     if apps:
-                        print(f"         Apps: {', '.join(apps[:6])}")
+                        safe_print(f"         Apps: {', '.join(apps[:6])}")
             elif domain:
-                print(f"     [{completed}/{total}] domain found but not Shopify:  {biz['name'][:35]:<35}  {domain}")
+                safe_print(f"     [{completed}/{total}] domain found but not Shopify:  {biz['name'][:35]:<35}  {domain}")
             else:
                 if completed % 10 == 0:
-                    print(f"     [{completed}/{total}] scanning... ({domains_found} domains, {shopify_found} Shopify so far)")
+                    safe_print(f"     [{completed}/{total}] scanning... ({domains_found} domains, {shopify_found} Shopify so far)")
 
-    # Output — include all Shopify stores (even SKIP for visibility), but CSV only gets qualified
-    all_shopify = [r for r in results if r["shopify"] and r["shopify"]["is_shopify"]]
+    csv_file.close()
+    try:
+        processed_log.close()
+    except Exception:
+        pass
+
+    # Build final list for summary (CSV is already written)
     shopify_results = [r for r in all_shopify if r["shopify"]["tier"] != "SKIP"]
     shopify_results.sort(key=lambda x: x["shopify"]["score"], reverse=True)
-
-    output_path = args.output or os.path.join(BASE_DIR, "florida_shopify_stores.csv")
-
-    if shopify_results:
-        fieldnames = [
-            "Business Name", "City", "State", "Zip", "Domain",
-            "Domain Method", "Score", "Tier", "Products", "Avg Price",
-            "Ad Pixels", "Apps", "Reviews",
-        ]
-        with open(output_path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            for r in shopify_results:
-                biz = r["business"]
-                s = r["shopify"]
-                sigs = s["signals"]
-                writer.writerow({
-                    "Business Name": biz["name"],
-                    "City": biz["city"],
-                    "State": biz["state"],
-                    "Zip": biz["zip"],
-                    "Domain": r["domain"],
-                    "Domain Method": r["domain_method"],
-                    "Score": s["score"],
-                    "Tier": s["tier"],
-                    "Products": sigs.get("products", ""),
-                    "Avg Price": sigs.get("avg_price", ""),
-                    "Ad Pixels": ", ".join(sigs.get("pixels", [])),
-                    "Apps": ", ".join(sigs.get("apps", [])),
-                    "Reviews": sigs.get("reviews", ""),
-                })
 
     # Summary
     print(f"\n{'='*70}")
